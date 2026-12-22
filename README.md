@@ -22,6 +22,7 @@ It is one Python program with no dependencies beyond what Raspberry Pi OS ships,
 - A best guess at anything unnamed ("Apple device", "Samsung TV", "Tuya-based smart plug"), clearly marked as a guess.
 - A to-do list at the top of the page: security warnings first, then new devices, devices hiding their activity, devices that mostly talk to ad trackers, devices on your guest Wi-Fi.
 - Per device: what it mostly does, when it was active, which sites it contacted, when it came and went, and which network services it leaves open.
+- How long each device has been online or offline, its time online in the last 24 hours and 7 days, and a timeline of the last week, one bar per day.
 - Say whose each device is and see activity per person. Merge a device's Wi-Fi and Ethernet entries into one.
 
 **Security**
@@ -219,6 +220,7 @@ Everything lanledger tells you comes from a rule simple enough to state. These a
 **Other labels**
 
 - **Online**: answered the sweep, or was listed by the Deco, within the last 5 minutes (three sweeps, if you lengthened the interval).
+- **Online time and the timeline** come from the log of comings and goings. A device counts as gone once it has been silent for those 5 minutes, and is recorded as gone from when it was last heard. So drops shorter than that do not show. A device with two merged entries is online while either is. Before a device's first recorded change it is taken to have been the other way (offline before it came online), back to when it was first seen or as far as the history goes (30 days); past that the dashboard says "more than". Time when lanledger was not running, such as during an update, is shown hatched and left out of the totals. Afterwards each device is compared with what was last recorded about it, so a change in that time is not lost, only its exact moment.
 - **Isolated**: the Deco has called it online for 30 minutes without a break, and in that time neither it nor any entry merged with it answered the Pi's sweep, while the sweep itself was working.
 - **The status at the top right turns red** when the sweep finds nothing, the DNS log cannot be read, or no lookup at all has arrived for an hour while devices are online.
 
@@ -231,7 +233,7 @@ Be clear-eyed about what a DNS-based tool can and cannot do.
 - **The same goes for blocking.** A device that bypasses the Pi's DNS is not affected by blocks.
 - **Guesses are guesses.** Device types and activity categories come from a built-in list of well-known services in `lanledger.py`. Anything not on it shows as "Other sites". The rules are set out in [How it decides](#how-it-decides).
 - **Phones use private hardware addresses.** A phone that rotates its address shows up as a new device each time.
-- **"Online" is approximate.** A sleeping phone often does not answer the sweep. Connecting a Deco makes this more accurate.
+- **"Online" is approximate.** A sleeping phone often does not answer the sweep, so its online time comes out lower than it really is. Connecting a Deco makes this more accurate. Online time recorded before December 2026 may be off around past updates, which were not yet kept as gaps.
 - **Isolated devices are out of reach.** A device you put in Device Isolation in the Deco app cannot talk to the Pi, so lanledger sees none of its lookups and cannot block anything for it. With a Deco connected, lanledger marks such devices "isolated" and stops warning that they are silent. It works this out from the Deco calling a device online while the Pi cannot reach it, so treat the label as a strong hint.
 - **The Pi becomes a dependency.** If it is off, nothing on your network can look up addresses. Adding a second DNS server on the router avoids that, but lets devices skip lanledger whenever they like.
 - **IPv6.** If your provider gives you IPv6, your router may advertise its own IPv6 DNS server alongside the Pi. Turn that off in the router if it has the setting.
