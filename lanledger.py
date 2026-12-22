@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS usage_hourly(mac TEXT, hour INTEGER, down INTEGER, up
   PRIMARY KEY(mac, hour)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, expires INTEGER);
 CREATE TABLE IF NOT EXISTS ports(mac TEXT PRIMARY KEY, ts INTEGER, open TEXT);
+CREATE TABLE IF NOT EXISTS gaps(start INTEGER, stop INTEGER);
 CREATE TABLE IF NOT EXISTS threats(dev TEXT, domain TEXT, listed TEXT, first INTEGER, last INTEGER, count INTEGER,
   PRIMARY KEY(dev, domain)) WITHOUT ROWID;
 """
@@ -450,6 +451,7 @@ class App:
         self.parent = {}        # merged devices: second adapter -> the device it belongs to
         self.load_parents()
         self.presence = None    # mac -> online, as of the last sweep
+        self.presence_rounds = 0
         self.fails = {}         # wrong dashboard passwords: who tried -> [how many, locked until]
         self.pw_lock = threading.Lock()
         self.speed = {}         # mac -> (down, up) bytes/s, from the Deco
@@ -524,8 +526,8 @@ class App:
             return r[0]["v"] if r else None
         self.x("INSERT INTO meta VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
 
-    def event(self, kind, mac="", info=""):
-        self.x("INSERT INTO events VALUES(?,?,?,?)", (int(time.time()), mac, kind, info[:200]))
+    def event(self, kind, mac="", info="", ts=None):
+        self.x("INSERT INTO events VALUES(?,?,?,?)", (int(time.time() if ts is None else ts), mac, kind, info[:200]))
 
     # ---- merged devices ---------------------------------------------------
     def load_parents(self):
@@ -675,14 +677,90 @@ class App:
 
     def track_presence(self):
         """Write an event when a device comes or goes. 'Gone' means silent for the same
-        few minutes the dashboard uses for 'offline', so a phone dozing does not flap."""
+        few minutes the dashboard uses for 'offline', so a phone dozing does not flap. A device that went is
+        recorded as gone from when it was last heard, which is a few minutes before anyone could tell.
+        After a restart, each device is compared with what was last recorded about it, so comings and goings
+        while lanledger was not running are not lost; that time itself is kept as a gap of unknown."""
+        now = int(time.time())
+        if not self.presence_rounds:
+            prev = int(self.meta("presence_ts") or 0)
+            if prev and now - prev > max(3 * self.a.scan_interval, 300):
+                self.x("INSERT INTO gaps VALUES(?,?)", (prev, now))
+        self.presence_rounds += 1
+        self.meta("presence_ts", now)
+        if self.presence_rounds == 1:
+            return  # just started: the Deco may not have reported yet, so the first comparison waits a sweep
         cutoff = self.online_cutoff()
-        state = {r["mac"]: r["last_seen"] >= cutoff for r in self.q("SELECT mac, last_seen FROM devices")}
-        if self.presence is not None:
-            for mac, on in state.items():
-                if mac in self.presence and self.presence[mac] != on:
-                    self.event("online" if on else "offline", mac)
+        rows = self.q("SELECT mac, last_seen FROM devices")
+        state = {r["mac"]: r["last_seen"] >= cutoff for r in rows}
+        before = self.presence if self.presence is not None else self.last_presence()
+        heard = {r["mac"]: r["last_seen"] for r in rows}
+        for mac, on in state.items():
+            if mac in before and before[mac] != on:
+                self.event("online" if on else "offline", mac, ts=now if on else min(heard[mac] or now, now))
         self.presence = state
+
+    def last_presence(self):
+        """mac -> online, as the last recorded coming or going of each device has it."""
+        return {r["mac"]: r["kind"] != "offline" for r in self.q(
+            """SELECT e.mac, e.kind FROM events e JOIN (SELECT mac, MAX(rowid) r FROM events
+               WHERE kind IN ('joined','online','offline') GROUP BY mac) m ON e.rowid=m.r""")}
+
+    def presence_timeline(self, fam, now, days=8):
+        """When a device (all its adapters together) was online, for the last `days` days: a list of
+        [from, to, 1 online / 0 offline / None unknown], and since when it has been as it is now.
+        Worked out from the recorded comings and goings. Before the first of them a device was as its first
+        one implies (offline before it came online), back to when it was first seen or as far as records go."""
+        marks = ",".join("?" * len(fam))
+        devs = self.q(f"SELECT mac, first_seen, last_seen FROM devices WHERE mac IN ({marks})", tuple(fam))
+        if not devs:
+            return None
+        start, cutoff = now - days * 86400, self.online_cutoff()
+        evs = self.q(f"""SELECT ts, mac, kind FROM events WHERE mac IN ({marks}) AND kind IN ('joined','online','offline')
+                         ORDER BY ts, rowid""", tuple(fam))
+        on = {}
+        for d in devs:
+            first = next((e for e in evs if e["mac"] == d["mac"]), None)
+            on[d["mac"]] = first["kind"] == "offline" if first else (d["last_seen"] or 0) >= cutoff
+        known_from = max(min(d["first_seen"] or now for d in devs), now - self.a.retention_days * 86400)
+        runs = [[known_from, any(on.values())]]
+        for e in evs:
+            on[e["mac"]] = e["kind"] != "offline"
+            if any(on.values()) != runs[-1][1]:
+                runs.append([min(max(e["ts"], runs[-1][0]), now), not runs[-1][1]])
+        live = any((d["last_seen"] or 0) >= cutoff for d in devs)
+        if live != runs[-1][1]:  # gone or back since the last sweep wrote it down
+            runs.append([now if live else max(runs[-1][0], min(max(d["last_seen"] or 0 for d in devs), now)), live])
+        runs = [r for i, r in enumerate(runs) if i + 1 == len(runs) or runs[i + 1][0] > r[0]]  # nothing that lasted no time
+        merged = [runs[0]]
+        for r in runs[1:]:
+            if r[1] != merged[-1][1]:
+                merged.append(r)
+        since = merged[-1][0]
+        segs = [[t, merged[i + 1][0] if i + 1 < len(merged) else now, int(s)] for i, (t, s) in enumerate(merged)]
+        gaps = [(g["start"], g["stop"]) for g in self.q("SELECT start, stop FROM gaps WHERE stop>? AND start<? ORDER BY start", (start, now))]
+        out = []
+        for a, b, s in segs:
+            a, t = max(a, start), max(a, start)
+            if b <= a:
+                continue
+            for g0, g1 in gaps:
+                if g0 < b and g1 > t and s is not None:
+                    if g0 > t:
+                        out.append([t, g0, s])
+                    out.append([max(g0, t), min(g1, b), None])
+                    t = min(g1, b)
+            if t < b:
+                out.append([t, b, s])
+        tidy = []
+        for seg in out:
+            if tidy and tidy[-1][2] == seg[2] and tidy[-1][1] == seg[0]:
+                tidy[-1][1] = seg[1]
+            elif seg[1] > seg[0]:
+                tidy.append(seg)
+        # from: nothing is known before this (lanledger had not seen the device yet, or records go no further back)
+        return {"online": live, "since": since, "exact": since > known_from or known_from > now - self.a.retention_days * 86400,
+                "from": max(known_from, start), "segments": tidy}
 
     def notify(self, text, plain=""):
         """Optional push alert: plain-text POST, which is what ntfy.sh and most webhooks take.
@@ -893,6 +971,7 @@ class App:
                     old = int(time.time()) - self.a.retention_days * 86400
                     for t in ("events", "health", "speed"):
                         self.x(f"DELETE FROM {t} WHERE ts<?", (old,))
+                    self.x("DELETE FROM gaps WHERE stop<?", (old,))
                     self.x("DELETE FROM usage_hourly WHERE hour<?", (old,))
                     self.x("DELETE FROM sessions WHERE expires<?", (int(time.time()),))
             except Exception as e:
@@ -1325,6 +1404,7 @@ class App:
             "threats": self.q(f"""SELECT domain name, listed, first, last, count c FROM threats WHERE dev IN ({marks}) AND last>=?
                                   ORDER BY last DESC LIMIT 20""", (*fam, since)),
             "ports": {"ts": ports[0]["ts"], "open": json.loads(ports[0]["open"])} if ports else None,
+            "presence": self.presence_timeline(fam, int(time.time())),
         }
 
     def api_domain(self, p):

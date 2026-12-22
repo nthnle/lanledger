@@ -830,5 +830,93 @@ class Export(Case):
         self.assertNotIn("band2_4", rows[1])
 
 
+class Presence(Case):
+    """How long devices were online: the comings and goings behind it, and the timeline worked out from them."""
+    def setUp(self):
+        super().setUp()
+        self.H = 3600
+
+    def fresh(self, mac, first_days_ago=20, last_seen=None, **cols):
+        self.device(mac, first_days_ago, **({"last_seen": last_seen} if last_seen else {}), **cols)
+        self.app.x("DELETE FROM events WHERE mac=?", (mac,))   # the "joined" the helper's sighting wrote
+
+    def went(self, mac, kind, ago):
+        self.app.event(kind, mac, ts=self.now - ago)
+
+    def timeline(self, fam):
+        return self.app.presence_timeline(fam, self.now)
+
+    def test_a_restart_catches_up_with_what_changed_while_it_was_off(self):
+        self.fresh(A, last_seen=self.now - 2 * self.H)     # recorded as online, silent since before the restart
+        self.fresh(B)                                      # recorded as offline, back now
+        self.went(A, "online", 5 * self.H)
+        self.went(B, "offline", 5 * self.H)
+        self.app.meta("presence_ts", self.now - 3 * self.H)
+        self.app.track_presence()                          # first sweep after starting: waits for the Deco
+        self.assertEqual(self.app.q("SELECT COUNT(*) n FROM events WHERE ts>?", (self.now - 4 * self.H,))[0]["n"], 0)
+        self.app.track_presence()
+        got = {(r["mac"], r["kind"]): r["ts"] for r in self.app.q("SELECT mac, kind, ts FROM events WHERE ts>?", (self.now - 4 * self.H,))}
+        self.assertEqual(got[(A, "offline")], self.now - 2 * self.H)  # gone from when it was last heard, not from now
+        self.assertIn((B, "online"), got)
+        # and the time lanledger was not running is kept
+        gap = self.app.q("SELECT start, stop FROM gaps")[0]
+        self.assertEqual(gap["start"], self.now - 3 * self.H)
+
+    def test_a_quick_restart_is_not_a_gap(self):
+        self.app.meta("presence_ts", int(time.time()) - 60)
+        self.app.track_presence()
+        self.assertEqual(self.app.q("SELECT COUNT(*) n FROM gaps")[0]["n"], 0)
+
+    def test_on_and_off(self):
+        self.fresh(A, first_days_ago=3)
+        self.went(A, "joined", 3 * DAY)
+        self.went(A, "offline", 2 * DAY)
+        self.went(A, "online", DAY)
+        t = self.timeline([A])
+        first = self.app.q("SELECT first_seen FROM devices WHERE mac=?", (A,))[0]["first_seen"]
+        self.assertEqual(t["segments"], [[first, self.now - 2 * DAY, 1], [self.now - 2 * DAY, self.now - DAY, 0], [self.now - DAY, self.now, 1]])
+        self.assertTrue(t["online"])
+        self.assertEqual(t["since"], self.now - DAY)
+        self.assertTrue(t["exact"])
+        self.assertEqual(t["from"], first)              # nothing before it was first seen
+
+    def test_a_device_that_never_changed_has_been_on_as_long_as_records_go(self):
+        self.fresh(A, first_days_ago=60)
+        t = self.timeline([A])
+        self.assertEqual(t["segments"], [[self.now - 8 * DAY, self.now, 1]])
+        self.assertFalse(t["exact"])                    # "more than", since the records stop at 30 days
+
+    def test_before_its_first_recorded_change_it_was_the_other_way(self):
+        self.fresh(A, first_days_ago=60)
+        self.went(A, "online", 2 * DAY)                 # came online two days ago, so it was off before that
+        self.assertEqual(self.timeline([A])["segments"], [[self.now - 8 * DAY, self.now - 2 * DAY, 0], [self.now - 2 * DAY, self.now, 1]])
+
+    def test_time_lanledger_was_not_running_is_unknown(self):
+        self.fresh(A, first_days_ago=60)
+        self.app.x("INSERT INTO gaps VALUES(?,?)", (self.now - 3 * self.H, self.now - 2 * self.H))
+        t = self.timeline([A])
+        self.assertEqual(t["segments"], [[self.now - 8 * DAY, self.now - 3 * self.H, 1], [self.now - 3 * self.H, self.now - 2 * self.H, None],
+                                         [self.now - 2 * self.H, self.now, 1]])
+        self.assertEqual(t["since"], self.now - 30 * DAY)  # still online throughout: a restart does not start the count again
+
+    def test_two_adapters_count_as_one_device(self):
+        self.fresh(A, first_days_ago=60)
+        self.fresh(B, first_days_ago=60, last_seen=self.now - DAY)
+        self.went(A, "online", 2 * DAY)                 # cable from two days ago
+        self.went(B, "offline", DAY)                    # Wi-Fi until yesterday
+        self.assertEqual(self.timeline([A, B])["segments"], [[self.now - 8 * DAY, self.now, 1]])
+
+    def test_gone_since_the_last_sweep(self):
+        self.fresh(A, first_days_ago=60, last_seen=self.now - 20 * 60)
+        self.went(A, "online", DAY)                     # nothing written yet about it going
+        t = self.timeline([A])
+        self.assertFalse(t["online"])
+        self.assertEqual(t["segments"][-1], [self.now - 20 * 60, self.now, 0])
+
+    def test_the_device_page_carries_it(self):
+        self.fresh(A)
+        self.assertTrue(self.app.api_device({"mac": A})["presence"]["online"])
+
+
 if __name__ == "__main__":
     unittest.main()

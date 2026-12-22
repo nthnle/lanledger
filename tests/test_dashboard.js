@@ -49,4 +49,30 @@ assert.strictEqual(ago(secs(30)), "just now");
 assert.strictEqual(ago(secs(600)), "10 min ago");
 assert.strictEqual(ago(secs(3 * 3600)), "3 h ago");
 
+// ---- how long a device was online ----
+const {dur, onlineIn, presenceDays, presenceSay} = load(fn("dur") + fn("onlineIn") + fn("presenceDays") + fn("presenceSay"),
+  ["dur", "onlineIn", "presenceDays", "presenceSay"]);
+assert.strictEqual(dur(20), "under a minute");
+assert.strictEqual(dur(45 * 60), "45 min");
+assert.strictEqual(dur(3 * 3600 + 12 * 60), "3 h 12 min");
+assert.strictEqual(dur(2 * 3600), "2 h");
+assert.strictEqual(dur(52 * 3600), "2 d 4 h");
+assert.strictEqual(dur(7 * 86400), "7 d");
+const H = 3600, segs = [[0, 10 * H, 1], [10 * H, 12 * H, null], [12 * H, 20 * H, 0], [20 * H, 24 * H, 1]];
+assert.deepStrictEqual(onlineIn(segs, 0, 24 * H), {on: 14 * H, unknown: 2 * H});
+assert.deepStrictEqual(onlineIn(segs, 9 * H, 11 * H), {on: H, unknown: H});   // only the part inside the window counts
+// days run midnight to midnight where the browser is: build the times from local dates so this holds in any time zone
+const at = (d, h, m = 0) => new Date(2026, 11, d, h, m) / 1000;
+const now = at(21, 15);                                                         // 3 PM on the 21st
+const week = presenceDays([[at(19, 8), at(20, 18), 1], [at(20, 18), at(21, 9), 0], [at(21, 9), now, 1]], now, 3, at(19, 6));
+assert.deepStrictEqual(week.map(d => d.on / H), [6, 18, 16]);                  // today so far, yesterday, the day before
+const today = week[0].parts;
+assert.strictEqual(today[today.length - 1].st, "later");                        // the rest of today has not happened
+assert.ok(Math.abs(today[today.length - 1].left - 15 / 24) < 1e-9);
+assert.strictEqual(week[2].parts[0].st, "later");                               // before lanledger first saw it: blank
+assert.ok(Math.abs(week[2].parts[0].width - 6 / 24) < 1e-9);
+assert.ok(week.every(d => d.parts.every(x => x.st !== 0)));                     // offline is the bar itself, not drawn
+assert.strictEqual(presenceSay({online:true, exact:true, since:now - 3 * H}, now), "Online for 3 h");
+assert.strictEqual(presenceSay({online:false, exact:false, since:now - 30 * 86400}, now), "Offline for more than 30 d");
+
 console.log("dashboard helpers ok");

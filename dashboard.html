@@ -167,6 +167,18 @@ button:disabled,input:disabled{opacity:.5;cursor:not-allowed}
 .chart>div:hover i{background:var(--accent)}
 .chart .none{position:absolute;inset:0;display:grid;place-items:center;color:var(--mute);pointer-events:none}
 .axis{display:flex;justify-content:space-between;font-size:11px;color:var(--mute);margin-top:4px}
+.days{display:grid;grid-template-columns:auto minmax(0,1fr);gap:5px 10px;align-items:center;font-size:12.5px;margin-top:10px}
+.days>span{color:var(--mute);white-space:nowrap;font-variant-numeric:tabular-nums}
+.day{position:relative;height:14px;background:var(--raise);border-radius:4px;overflow:hidden}
+.day i{position:absolute;top:0;bottom:0}
+.day i.on{background:var(--ok)}
+.day i.unk{background:repeating-linear-gradient(135deg,var(--edge) 0 2px,transparent 2px 5px)}
+.day i.later{background:var(--card)}
+.days .axis{grid-column:2;margin-top:0}
+.legend{display:flex;gap:4px 14px;flex-wrap:wrap;font-size:12px;color:var(--mute);margin-top:8px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px;background:var(--raise);border:1px solid var(--line)}
+.legend i.on{background:var(--ok);border-color:var(--ok)}
+.legend i.unk{background:repeating-linear-gradient(135deg,var(--edge) 0 2px,transparent 2px 5px)}
 .acts{margin:12px 0}
 .acts h4{font-size:12px;font-weight:600;color:var(--mute);margin:0 0 4px}
 .act-row{display:flex;gap:10px;align-items:baseline;padding:5px 8px;border-radius:6px}
@@ -440,6 +452,44 @@ function fmtBytes(n){
 }
 const fmtRate = n => fmtBytes(n) + "/s";
 const when = ts => new Date(ts*1000).toLocaleString([], {month:"short", day:"numeric", hour:"numeric", minute:"2-digit"});
+// a length of time, in seconds, as people say it: "45 min", "3 h 12 min", "2 d 4 h"
+function dur(s){
+  const m = Math.round(Math.max(0, s) / 60);
+  if (m < 1) return "under a minute";
+  if (m < 60) return m + " min";
+  const h = Math.floor(m / 60), d = Math.floor(h / 24);
+  if (d) return h % 24 ? `${d} d ${h % 24} h` : `${d} d`;
+  return m % 60 ? `${h} h ${m % 60} min` : `${h} h`;
+}
+// of [from, to, 1|0|null] segments: how long it was online, and how long nobody knows, between two times
+function onlineIn(segs, a, b){
+  let on = 0, unknown = 0;
+  for (const [s, e, st] of segs) {
+    const t = Math.max(0, Math.min(e, b) - Math.max(s, a));
+    if (st === 1) on += t; else if (st === null) unknown += t;
+  }
+  return {on, unknown};
+}
+// the last `n` days, today first, each cut from midnight to midnight where the browser is, with the
+// segments that fall in it as fractions of the day; what has not happened yet today, and what came before
+// lanledger knew the device (`from`), are both blank ("later")
+function presenceDays(segs, now, n, from = 0){
+  const out = [], mid = new Date(now * 1000);
+  mid.setHours(0, 0, 0, 0);
+  for (let i = 0; i < n; i++) {
+    const day = new Date(mid); day.setDate(mid.getDate() - i);
+    const next = new Date(day); next.setDate(day.getDate() + 1);
+    const a = day / 1000, b = next / 1000, len = b - a, parts = [];
+    if (from > a) { const t = Math.min(from, b); parts.push({from:a, to:t, st:"later", left:0, width:(t - a) / len}); }
+    for (const [s, e, st] of segs) {
+      const f = Math.max(s, a), t = Math.min(e, b, now);
+      if (t > f && st !== 0) parts.push({from:f, to:t, st, left:(f - a) / len, width:(t - f) / len});
+    }
+    if (now < b) parts.push({from:now, to:b, st:"later", left:(now - a) / len, width:(b - now) / len});
+    out.push({start:a, end:b, parts, ...onlineIn(segs, a, Math.min(b, now))});
+  }
+  return out;
+}
 const CONN = {wired:"Wired", band5:"Wi-Fi 5 GHz", band2_4:"Wi-Fi 2.4 GHz", band6:"Wi-Fi 6 GHz"};
 const connName = c => CONN[c] || c || "";
 // "Office" -> "Office Deco": the mesh unit a device connects through, which says roughly where it is.
@@ -1195,6 +1245,35 @@ function detailHead(d){
 }
 const EVENT = {joined:"First seen on the network", online:"Came online", offline:"Went offline",
   threat:"Tried to reach a site on the malware and phishing list", impostor:"Answered as your router"};
+// "Online for 3 h 12 min", from what the server worked out (see presence_timeline in lanledger.py)
+function presenceSay(p, now){
+  return `${p.online ? "Online" : "Offline"} for ${p.exact ? "" : "more than "}${dur(now - p.since)}`;
+}
+function presenceView(p){
+  if (!p || !p.segments.length) return null;
+  const now = Date.now() / 1000, days = presenceDays(p.segments, now, 7, p.from);
+  const day1 = onlineIn(p.segments, now - 86400, now), week = onlineIn(p.segments, now - 7 * 86400, now);
+  const name = (d, i) => i === 0 ? "Today" : i === 1 ? "Yesterday" : new Date(d.start * 1000).toLocaleDateString([], {weekday:"short", day:"numeric"});
+  const clock = ts => new Date(ts * 1000).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"});
+  const hour = h => new Date(2000, 0, 1, h).toLocaleTimeString([], {hour:"numeric"});
+  const tip = x => `${x.st === 1 ? "Online" : "lanledger was not running"} ${clock(x.from)} – ${clock(x.to)} (${dur(x.to - x.from)})`;
+  return [
+    el("div", {class:"sec"}, el("h3", {}, "When it was online")),
+    el("p", {class:"say"}, el("b", {}, presenceSay(p, now)), p.exact ? `, since ${when(p.since)}` : ""),
+    el("div", {class:"kv"}, el("span", {}, el("b", {}, dur(day1.on)), " online in the last 24 hours"),
+      el("span", {}, el("b", {}, dur(week.on)), " in the last 7 days")),
+    week.unknown >= 60 ? el("p", {class:"cnt", style:"margin:0"}, `lanledger was not running for ${dur(week.unknown)} of the last 7 days, so that time is left out.`) : null,
+    el("div", {class:"days"},
+      days.map((d, i) => [el("span", {}, name(d, i)),
+        el("div", {class:"day", role:"img", "aria-label":`${name(d, i)}: online ${dur(d.on)}`},
+          d.parts.map(x => el("i", {class: x.st === 1 ? "on" : x.st === null ? "unk" : "later",
+            style:`left:${(x.left * 100).toFixed(2)}%;width:${(x.width * 100).toFixed(2)}%`, title: x.st === "later" ? null : tip(x)})))]),
+      el("div", {class:"axis"}, [0, 6, 12, 18, 0].map(h => el("span", {}, hour(h))))),
+    el("div", {class:"legend"}, el("span", {}, el("i", {class:"on"}), "Online"), el("span", {}, el("i", {}), "Offline"),
+      p.segments.some(s => s[2] === null) ? el("span", {}, el("i", {class:"unk"}), "lanledger not running") : null),
+    el("p", {class:"cnt", style:"margin:6px 0 0"}, "Counts as offline after about 5 minutes without a sign of it, so shorter drops do not show. Phones that doze with the screen off can look offline."),
+  ];
+}
 async function checkPorts(d){
   portsBusy = true; renderDetail();
   const r = await post("/api/ports", {mac:d.mac});
@@ -1218,7 +1297,7 @@ async function renderDetail(refresh){
     const total = data.hourly.reduce((n, p) => n + p.c, 0), u = data.usage, period = range === 24 ? "24 hours" : range === 168 ? "7 days" : "30 days";
     fill(head, el("div", {class:"dtitle"}, icon(d, true),
         el("div", {}, el("h2", {}, devName(d), d.known ? null : el("span", {class:"tag new"}, "new")),
-          el("div", {class:"dstate"}, [d.online ? "Online now" : "Offline, last seen " + ago(d.last_seen), d.owner, connName(d.conn_live || d.conn), nodeName(d)].filter(Boolean).join(" · "))),
+          el("div", {class:"dstate"}, [data.presence ? presenceSay(data.presence, Date.now() / 1000) : d.online ? "Online now" : "Offline, last seen " + ago(d.last_seen), d.owner, connName(d.conn_live || d.conn), nodeName(d)].filter(Boolean).join(" · "))),
         el("button", {class:"x", "aria-label":"Close device details", title:"Close", onclick:deselect}, "×")),
       d.private ? el("p", {class:"say", style:"margin-top:12px"}, "You asked lanledger not to record what this device looks up.")
         : data.activity.length ? el("p", {class:"say", style:"margin-top:12px"}, sentence(data.activity)) : null,
@@ -1254,6 +1333,7 @@ async function renderDetail(refresh){
       "This device uses a VPN, iCloud Private Relay or private DNS, so part of what it does is not visible here.") : null,
     chart(data.hourly, range),
     activityList(data.activity),
+    presenceView(data.presence),
     (data.threats || []).length ? [el("div", {class:"sec"}, el("h3", {style:"color:var(--bad)"}, "Sites on the malware and phishing list")),
       el("ul", {class:"lst"}, data.threats.map(t => el("li", {}, el("span", {class:"grow mono"}, t.name),
         el("span", {class:"mute"}, `${fmt(t.c)} ${t.c === 1 ? "try" : "tries"}, last ${ago(t.last)}`))))] : null,
